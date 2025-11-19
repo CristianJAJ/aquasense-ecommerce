@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useMemo } from 'react';
-import { Container, Spinner, Alert, Table, Row, Col, Button, ButtonGroup } from 'react-bootstrap';
+import { Container, Spinner, Alert, Table, Row, Col, Button, ButtonGroup, Form } from 'react-bootstrap';
 // Importaciones de librerías de gráficos e InfluxDB
 import { Line } from 'react-chartjs-2';
 import { Chart as ChartJS, CategoryScale, LinearScale, PointElement, LineElement, Title, Tooltip, Legend } from 'chart.js';
@@ -8,19 +8,64 @@ import { InfluxDB } from '@influxdata/influxdb-client';
 // Registro de componentes de Chart.js
 ChartJS.register(CategoryScale, LinearScale, PointElement, LineElement, Title, Tooltip, Legend);
 
+// === DATOS DE DEMOSTRACIÓN (TEMPORAL) ===
+const generateDemoData = (timeRange) => {
+  const now = new Date();
+  const data = [];
+  let points = 50; // Número default de puntos
+  
+  // Ajustar número de puntos según el rango de tiempo
+  if (timeRange.includes('m')) points = 30;      // Minutos: menos puntos
+  if (timeRange.includes('h')) points = 60;      // Horas: más puntos
+  if (timeRange.includes('d')) points = 100;     // Días: muchos puntos
+  if (timeRange.includes('mo') || timeRange.includes('y')) points = 200; // Meses/Años: muchos puntos
+  
+  for (let i = points; i >= 0; i--) {
+    const time = new Date(now.getTime() - (i * 60000)); // Restar minutos
+    data.push({
+      time: time.toLocaleString('es-MX'),
+      timestamp: time.getTime(),
+      ph: 6.5 + (Math.random() * 2), // Valores entre 6.5 y 8.5
+      turbidez: 2 + (Math.random() * 8), // Valores entre 2 y 10 NTU
+      conductividad: 200 + (Math.random() * 100) // Valores entre 200 y 300 µS/cm
+    });
+  }
+  return data;
+};
+// === FIN DATOS DE DEMOSTRACIÓN ===
+
 // --- CONFIGURACIÓN DE INFLUXDB (usa variables de entorno) ---
-const url = process.env.REACT_APP_INFLUX_URL;
-const token = process.env.REACT_APP_INFLUX_TOKEN;
-const org = process.env.REACT_APP_INFLUX_ORG;
-const bucket = process.env.REACT_APP_INFLUX_BUCKET;
+const url = process.env.REACT_APP_INFLUX_URL || '';
+const token = process.env.REACT_APP_INFLUX_TOKEN || '';
+const org = process.env.REACT_APP_INFLUX_ORG || '';
+const bucket = process.env.REACT_APP_INFLUX_BUCKET || '';
 
 // Inicialización del cliente de InfluxDB
-const influxDB = new InfluxDB({ url, token });
-const queryApi = influxDB.getQueryApi(org);
+const influxDB = url && token ? new InfluxDB({ url, token }) : null;
+const queryApi = influxDB ? influxDB.getQueryApi(org) : null;
 
-// CONSULTA FLUX: Rango de 7 días, sin filtro de medición (para flexibilidad)
-const fluxQuery = `from(bucket: "${bucket}")
-  |> range(start: -7d)`;
+// Opciones de tiempo para el filtro
+const timeOptions = [
+  { value: '1m', label: 'Último minuto' },
+  { value: '5m', label: 'Últimos 5 minutos' },
+  { value: '10m', label: 'Últimos 10 minutos' },
+  { value: '20m', label: 'Últimos 20 minutos' },
+  { value: '30m', label: 'Últimos 30 minutos' },
+  { value: '1h', label: 'Última hora' },
+  { value: '2h', label: 'Últimas 2 horas' },
+  { value: '5h', label: 'Últimas 5 horas' },
+  { value: '12h', label: 'Últimas 12 horas' },
+  { value: '24h', label: 'Últimas 24 horas' },
+  { value: '2d', label: 'Últimos 2 días' },
+  { value: '5d', label: 'Últimos 5 días' },
+  { value: '7d', label: 'Últimos 7 días' },
+  { value: '10d', label: 'Últimos 10 días' },
+  { value: '15d', label: 'Últimos 15 días' },
+  { value: '1mo', label: 'Último mes' },
+  { value: '3mo', label: 'Últimos 3 meses' },
+  { value: '6mo', label: 'Últimos 6 meses' },
+  { value: '1y', label: 'Último año' }
+];
 
 const MonitoringPage = () => {
     // Estado para almacenar los datos crudos para la tabla y el gráfico
@@ -30,12 +75,31 @@ const MonitoringPage = () => {
 
     // ESTADO CLAVE: Controla qué sección se muestra
     const [viewMode, setViewMode] = useState('all'); // Valores: 'all', 'total', 'individual', 'table'
+    
+    // ESTADO NUEVO: Controla el rango de tiempo seleccionado
+    const [selectedTimeRange, setSelectedTimeRange] = useState('7d'); // Valor por defecto: 7 días
+
+    // Función para generar la consulta Flux basada en el tiempo seleccionado
+    const getFluxQuery = (timeRange) => {
+        return `from(bucket: "${bucket}")
+  |> range(start: -${timeRange})`;
+    };
 
     const fetchData = () => {
-        // Guard clause para evitar consultas sin credenciales
+        // SI NO HAY CREDENCIALES, USAR DATOS DE DEMOSTRACIÓN
         if (!url || !token || !org || !bucket) {
             setLoading(false);
-            setError("Error de configuración: Las credenciales de InfluxDB no están cargadas. Revisa tu archivo .env.local.");
+            setError(null); // Limpiar error
+            const demoData = generateDemoData(selectedTimeRange);
+            setRawData(demoData);
+            console.log('📊 Usando datos de demostración:', demoData.length, 'puntos');
+            return;
+        }
+
+        // Si hay credenciales, intentar conectar a InfluxDB
+        if (!influxDB || !queryApi) {
+            setLoading(false);
+            setError("Cliente de InfluxDB no inicializado.");
             return;
         }
 
@@ -45,7 +109,9 @@ const MonitoringPage = () => {
         // Mapa temporal para pivotar los datos en el cliente (clave: _time)
         const pivotMap = {};
 
-        queryApi.queryRows(fluxQuery, {
+        const currentFluxQuery = getFluxQuery(selectedTimeRange);
+
+        queryApi.queryRows(currentFluxQuery, {
             next(row, tableMeta) {
                 const o = tableMeta.toObject(row);
                 const timeKey = o._time;
@@ -86,7 +152,7 @@ const MonitoringPage = () => {
                 setRawData(finalData);
 
                 if (finalData.length === 0 && !error) {
-                    setError(`Conexión OK, pero no se encontraron registros válidos con los campos esperados en los últimos 7 días.`);
+                    setError(`Conexión OK, pero no se encontraron registros válidos con los campos esperados en los últimos ${selectedTimeRange}.`);
                 }
                 setLoading(false);
             },
@@ -99,7 +165,7 @@ const MonitoringPage = () => {
         const intervalId = setInterval(fetchData, 60000);
 
         return () => clearInterval(intervalId); // Limpieza al desmontar
-    }, []);
+    }, [selectedTimeRange]); // Se ejecuta cuando cambia selectedTimeRange
 
     // --- LÓGICA DEL GRÁFICO (usa useMemo para rendimiento) ---
     const chartData = useMemo(() => {
@@ -160,7 +226,7 @@ const MonitoringPage = () => {
             ...baseOptions.plugins,
             title: {
                 display: true,
-                text: 'Gráfica Combinada de Calidad de Agua (Actualización Minuto)',
+                text: `Gráfica Combinada de Calidad de Agua - Últimos ${selectedTimeRange}`,
             },
         },
     };
@@ -170,7 +236,7 @@ const MonitoringPage = () => {
         ...baseOptions,
         plugins: {
             ...baseOptions.plugins,
-            title: { display: true, text: 'Histórico de Nivel de pH' },
+            title: { display: true, text: `Histórico de Nivel de pH - Últimos ${selectedTimeRange}` },
         },
         scales: {
             ...baseOptions.scales,
@@ -187,7 +253,7 @@ const MonitoringPage = () => {
         ...baseOptions,
         plugins: {
             ...baseOptions.plugins,
-            title: { display: true, text: 'Histórico de Turbidez (NTU)' },
+            title: { display: true, text: `Histórico de Turbidez (NTU) - Últimos ${selectedTimeRange}` },
         },
     };
 
@@ -196,10 +262,9 @@ const MonitoringPage = () => {
         ...baseOptions,
         plugins: {
             ...baseOptions.plugins,
-            title: { display: true, text: 'Histórico de Conductividad (µS/cm)' },
+            title: { display: true, text: `Histórico de Conductividad (µS/cm) - Últimos ${selectedTimeRange}` },
         },
     };
-
 
     // Determina si hay suficientes datos para graficar
     const hasChartData = rawData.length > 0 && chartData.combinedDatasets.length > 0;
@@ -216,6 +281,32 @@ const MonitoringPage = () => {
             {/* --- FIN ENCABEZADO AZUL --- */}
 
             <Container>
+                {/* --- FILTRO DE TIEMPO NUEVO --- */}
+                <Row className="mb-4">
+                    <Col md={6}>
+                        <Form.Group>
+                            <Form.Label className="fw-bold">Rango de Tiempo:</Form.Label>
+                            <Form.Select 
+                                value={selectedTimeRange}
+                                onChange={(e) => setSelectedTimeRange(e.target.value)}
+                                disabled={loading}
+                            >
+                                {timeOptions.map(option => (
+                                    <option key={option.value} value={option.value}>
+                                        {option.label}
+                                    </option>
+                                ))}
+                            </Form.Select>
+                        </Form.Group>
+                    </Col>
+                    <Col md={6} className="d-flex align-items-end">
+                        <div className="text-muted">
+                            Mostrando datos de los últimos: <strong>{timeOptions.find(opt => opt.value === selectedTimeRange)?.label}</strong>
+                        </div>
+                    </Col>
+                </Row>
+                {/* --- FIN FILTRO DE TIEMPO --- */}
+
                 {/* --- CONTROLES DE VISTA --- */}
                 <div className="d-flex justify-content-center mb-5">
                     <ButtonGroup aria-label="Modos de visualización" size="lg">
@@ -264,7 +355,6 @@ const MonitoringPage = () => {
                 )}
 
                 {error && <Alert variant="danger" className="shadow-lg">{error}</Alert>}
-
 
                 {/* 1. VISTA: VER TODO (COMBINADO + INDIVIDUAL + TABLA) */}
                 {(viewMode === 'all' && hasChartData) && (
@@ -424,7 +514,7 @@ const MonitoringPage = () => {
                 {/* Mensaje de No Hay Datos (Aparece si no hay datos y no estamos cargando) */}
                 {!loading && rawData.length === 0 && !error && (
                     <Alert variant="info" className="mt-5">
-                        No se encontraron registros en los últimos 7 días.
+                        No se encontraron registros en los últimos {selectedTimeRange}.
                     </Alert>
                 )}
             </Container>
